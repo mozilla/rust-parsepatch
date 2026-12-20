@@ -159,6 +159,10 @@ impl<'a> LineReader<'a> {
         self.buf.starts_with(b"deleted file")
     }
 
+    fn is_similarity_index(&self) -> bool {
+        self.buf.starts_with(b"similarity index ") || self.buf.starts_with(b"dissimilarity index ")
+    }
+
     fn get_line(&self) -> usize {
         self.line
     }
@@ -389,6 +393,24 @@ impl<'a> PatchReader<'a> {
             None
         };
 
+        // `git diff -M` and `-C` write a similarity line before "rename from"
+        // or "copy from": skip it so the rename or copy is seen.
+        while line.is_similarity_index() {
+            line = if let Some(line) = self.next(PatchReader::mv, false) {
+                line
+            } else {
+                // Nothing more... so close it
+                let (old, new) = diff_line.parse_files()?;
+
+                trace!("Single diff line (similarity index): new: {}", new);
+
+                let diff = patch.new_diff();
+                diff.set_info(old, new, FileOp::None, None, file_mode);
+                diff.close();
+                return Ok(());
+            };
+        }
+
         let op = line.get_file_op();
 
         trace!(
@@ -436,7 +458,12 @@ impl<'a> PatchReader<'a> {
             let diff = patch.new_diff();
             diff.set_info(old, new, op, None, file_mode);
 
-            if let Some(mut _line) = self.next(PatchReader::mv, false) {
+            let mut next = self.next(PatchReader::mv, false);
+            if next.as_ref().is_some_and(LineReader::is_index) {
+                // A git rename or copy with changes has an "index" line too.
+                next = self.next(PatchReader::mv, false);
+            }
+            if let Some(mut _line) = next {
                 if _line.is_triple_minus() {
                     // skip +++ line
                     self.next(PatchReader::mv, false);

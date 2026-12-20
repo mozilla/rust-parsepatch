@@ -312,3 +312,76 @@ fn test_parse() {
         }
     }
 }
+
+fn parse_buf(buf: &[u8]) -> PatchImpl {
+    let mut patch = PatchImpl { diffs: Vec::new() };
+    PatchReader::by_buf(buf, &mut patch).unwrap();
+    patch
+}
+
+#[test]
+fn test_git_rename_with_similarity_index() {
+    // `git diff -M` writes a "similarity index" line before "rename from".
+    let patch = parse_buf(
+        b"diff --git a/old b/new
+similarity index 100%
+rename from old
+rename to new
+diff --git a/noop b/noop
+new file mode 100644
+index 0000000..e69de29
+",
+    );
+    assert_eq!(patch.diffs.len(), 2, "{:?}", patch);
+    assert_eq!(patch.diffs[0].filename, "new");
+    assert_eq!(patch.diffs[0].renamed_from.as_deref(), Some("old"));
+    assert!(patch.diffs[0].hunks.is_empty());
+    assert_eq!(patch.diffs[1].filename, "noop");
+    assert!(patch.diffs[1].new);
+}
+
+#[test]
+fn test_git_rename_with_similarity_index_and_changes() {
+    // A partial rename also has an "index" line before the ---/+++ lines.
+    let patch = parse_buf(
+        b"diff --git a/bob b/bobles
+similarity index 50%
+rename from bob
+rename to bobles
+index 696fb6b..69e5bf7 100644
+--- a/bob
++++ b/bobles
+@@ -1 +1,2 @@
+ bob
++les
+",
+    );
+    assert_eq!(patch.diffs.len(), 1, "{:?}", patch);
+    let diff = &patch.diffs[0];
+    assert_eq!(diff.filename, "bobles");
+    assert_eq!(diff.renamed_from.as_deref(), Some("bob"));
+    assert!(!diff.new);
+    assert_eq!(diff.hunks.len(), 1);
+    assert_eq!(
+        diff.hunks[0].lines,
+        vec![LineChange {
+            line: 2,
+            deleted: false,
+            data: "les".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn test_git_copy_with_similarity_index() {
+    let patch = parse_buf(
+        b"diff --git a/a b/b
+similarity index 100%
+copy from a
+copy to b
+",
+    );
+    assert_eq!(patch.diffs.len(), 1, "{:?}", patch);
+    assert_eq!(patch.diffs[0].filename, "b");
+    assert_eq!(patch.diffs[0].copied_from.as_deref(), Some("a"));
+}
