@@ -1,25 +1,13 @@
-extern crate chardet;
-extern crate encoding;
-extern crate env_logger;
-extern crate parsepatch;
-extern crate serde;
-
-#[macro_use]
-extern crate serde_derive;
-
-extern crate serde_json;
-
 use chardet::{charset2encoding, detect};
 use encoding::all::UTF_8;
 use encoding::label::encoding_from_whatwg_label;
 use encoding::{DecoderTrap, Encoding};
-use std::convert::TryInto;
+use parsepatch::*;
+use serde_derive::Deserialize;
 use std::fmt::{Debug, Formatter, Result};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-
-use crate::parsepatch::*;
 
 #[derive(Deserialize, PartialEq)]
 pub struct LineChange {
@@ -232,9 +220,19 @@ fn compare(path: PathBuf, json: &PatchImpl, patch: &mut PatchImpl) {
     );
 
     for (cj, cp) in json.diffs.iter().zip(patch.diffs.iter()) {
-        if path == Path::new("./tests/patches/D174915.patch") && cp.filename == "toolkit/content/tests/widgets/test_videocontrols_scrubber_position_nopreload.html" {
-            assert!(cp.copied_from.as_ref().is_some(), "The file must have been copied");
-            assert!(cp.copied_from.as_ref().unwrap() == "toolkit/content/tests/widgets/test_videocontrols_scrubber_position.html", "Source file must be correct");
+        if path == Path::new("./tests/patches/D174915.patch")
+            && cp.filename
+                == "toolkit/content/tests/widgets/test_videocontrols_scrubber_position_nopreload.html"
+        {
+            assert!(
+                cp.copied_from.as_ref().is_some(),
+                "The file must have been copied"
+            );
+            assert!(
+                cp.copied_from.as_ref().unwrap()
+                    == "toolkit/content/tests/widgets/test_videocontrols_scrubber_position.html",
+                "Source file must be correct"
+            );
         }
 
         assert!(

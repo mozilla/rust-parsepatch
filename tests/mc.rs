@@ -1,9 +1,7 @@
-extern crate parsepatch;
-use crate::parsepatch::*;
-
-use crossbeam::channel::{bounded, Receiver};
-use hglib::{export, hg, runcommand, Client, MkArg, Runner};
+use crossbeam::channel::{Receiver, bounded};
+use hglib::{Client, MkArg, Runner, export, hg, runcommand};
 use indicatif::{ProgressBar, ProgressStyle};
+use parsepatch::*;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::thread;

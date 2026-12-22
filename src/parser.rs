@@ -1,3 +1,4 @@
+use log::trace;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::File;
 use std::io::Read;
