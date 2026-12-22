@@ -106,9 +106,7 @@ impl FileOp {
 /// Type to read a patch
 pub struct PatchReader<'a> {
     buf: &'a [u8],
-    pos: usize,
     line: usize,
-    last: Option<LineReader<'a>>,
 }
 
 pub struct LineReader<'a> {
@@ -123,24 +121,19 @@ impl<'a> Debug for LineReader<'a> {
 }
 
 impl<'a> LineReader<'a> {
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+    fn is_diff(&self) -> bool {
+        self.buf.starts_with(b"diff -")
     }
 
     fn is_binary(&self) -> bool {
         self.buf == b"GIT binary patch"
+            || (self.buf.starts_with(b"Binary files ") && self.buf.ends_with(b" differ"))
     }
 
-    fn is_rename_from(&self) -> bool {
-        self.buf.starts_with(b"rename from")
-    }
-
-    fn is_copy_from(&self) -> bool {
-        self.buf.starts_with(b"copy from")
-    }
-
-    fn is_new_file(&self) -> bool {
-        self.buf.starts_with(b"new file")
+    fn is_index(&self) -> bool {
+        self.buf.starts_with(b"index ")
+            || self.buf.starts_with(b"similarity index ")
+            || self.buf.starts_with(b"dissimilarity index ")
     }
 
     fn is_triple_minus(&self) -> bool {
@@ -151,35 +144,15 @@ impl<'a> LineReader<'a> {
         self.buf.starts_with(b"+++ ")
     }
 
-    fn is_index(&self) -> bool {
-        self.buf.starts_with(b"index ")
-    }
-
-    fn is_deleted_file(&self) -> bool {
-        self.buf.starts_with(b"deleted file")
-    }
-
     fn get_line(&self) -> usize {
         self.line
     }
 
-    fn get_file_op(&self) -> FileOp {
-        if self.is_new_file() {
-            FileOp::New(self.parse_mode("new file mode "))
-        } else if self.is_deleted_file() {
-            FileOp::Deleted(self.parse_mode("deleted file mode "))
-        } else if self.is_rename_from() {
-            FileOp::Renamed
-        } else if self.is_copy_from() {
-            FileOp::Copied
-        } else {
-            FileOp::None
-        }
-    }
-
     pub fn parse_numbers(&self) -> Result<(u32, u32, u32, u32)> {
-        // we know that line is beginning with "@@ -"
-        let buf = unsafe { self.buf.get_unchecked(4..) };
+        let buf = self
+            .buf
+            .strip_prefix(b"@@ -")
+            .ok_or(ParsepatchError::InvalidHunkHeader(self.line))?;
 
         // NUMS_PAT = re.compile(r'^@@ -([0-9]+),?([0-9]+)? \+([0-9]+),?([0-9]+)? @@')
         let iter = &mut buf.iter();
@@ -281,13 +254,23 @@ impl<'a> LineReader<'a> {
         Ok((old, new))
     }
 
-    fn parse_mode(&self, start: &'static str) -> u32 {
-        // we know that line is beginning with "old/new mode "
-        // the following number is an octal number with 6 digits (so max is 8^6 - 1)
-        let buf = unsafe { self.buf.get_unchecked(start.len()..) };
-        buf.iter()
-            .take_while(|&&c| (b'0'..=b'7').contains(&c))
-            .fold(0, |r, &c| r * 8 + u32::from(c - b'0'))
+    fn parse_mode(&self, start: &'static str) -> Result<u32> {
+        let mode = self
+            .buf
+            .strip_prefix(start.as_bytes())
+            .and_then(|buf| std::str::from_utf8(buf).ok())
+            .and_then(|mode| u32::from_str_radix(mode, 8).ok());
+        mode.ok_or(ParsepatchError::InvalidHunkHeader(self.line))
+    }
+
+    // Git's rename/copy headers contain repository-relative paths without diff prefixes.
+    fn operation_path(&self, prefix: &str) -> Result<&'a str> {
+        let path = self
+            .buf
+            .strip_prefix(prefix.as_bytes())
+            .filter(|path| !path.is_empty())
+            .ok_or(ParsepatchError::NoFilename(self.line))?;
+        std::str::from_utf8(path).map_err(|_| ParsepatchError::InvalidString(self.line))
     }
 }
 
@@ -308,243 +291,142 @@ impl<'a> PatchReader<'a> {
 
     /// Read a patch from the given buffer
     pub fn by_buf<D: Diff, P: Patch<D>>(buf: &[u8], patch: &mut P) -> Result<()> {
-        let mut p = PatchReader {
-            buf,
-            pos: 0,
-            line: 1,
-            last: None,
-        };
-        p.parse(patch)
-    }
-
-    fn get_line(&self) -> usize {
-        self.line
+        PatchReader { buf, line: 1 }.parse(patch)
     }
 
     fn parse<D: Diff, P: Patch<D>>(&mut self, patch: &mut P) -> Result<()> {
-        while let Some(mut line) = self.next(PatchReader::starter, false) {
-            self.parse_diff(&mut line, patch)?;
+        while let Some(line) = self.next_line() {
+            if line.is_diff() {
+                self.parse_diff(line, patch)?;
+            } else if line.is_triple_minus() {
+                // In a Git patch, a leading "--- " can be part of the commit message.
+                let marker = b"\ndiff -";
+                if let Some(pos) = self.buf.windows(marker.len()).position(|w| w == marker) {
+                    self.line += self.buf[..=pos].iter().filter(|&&c| c == b'\n').count();
+                    self.buf = &self.buf[pos + 1..];
+                } else {
+                    self.parse_minus(line, FileOp::None, None, None, patch)?;
+                }
+            }
         }
         patch.close();
-
         Ok(())
     }
 
     fn parse_diff<D: Diff, P: Patch<D>>(
         &mut self,
-        diff_line: &mut LineReader,
+        header: LineReader,
         patch: &mut P,
     ) -> Result<()> {
-        trace!("Diff {:?}", diff_line);
-        if diff_line.is_triple_minus() {
-            // The diff starts with a ---: need to look ahead for no "diff ..."
-            // to be sure that we aren't in the header.
-            let diff = b"\ndiff -";
-            let buf = unsafe { self.buf.get_unchecked(self.pos..) };
-            if let Some(pos) = buf.windows(diff.len()).position(|win| win == diff) {
-                // +1 for the '\n'
-                self.pos += pos + 1;
-                return Ok(());
-            }
-            self.parse_minus(diff_line, FileOp::None, None, patch)?;
-            return Ok(());
-        }
+        let mut op = FileOp::None;
+        let mut file_mode = None;
+        let mut paths = None;
+        let mut binary_sizes = None;
+        let mut has_header = false;
 
-        let mut line = if let Some(line) = self.next(PatchReader::mv, false) {
-            line
-        } else {
-            // Nothing more... so close it
-            let (old, new) = diff_line.parse_files()?;
-
-            trace!("Single diff line: new: {}", new);
-
-            let diff = patch.new_diff();
-            diff.set_info(old, new, FileOp::None, None, None);
-            diff.close();
-            return Ok(());
-        };
-
-        let file_mode = if PatchReader::old_mode(&line) {
-            let old = line.parse_mode("old mode ");
-            let l = self
-                .next(PatchReader::mv, false)
-                .ok_or_else(|| ParsepatchError::NewModeExpected(self.get_line()))?;
-            let new = l.parse_mode("new mode ");
-            let file_mode = FileMode { old, new };
-            if let Some(l) = self.next(PatchReader::mv, false) {
-                line = l;
-                Some(file_mode)
-            } else {
-                // Nothing more... so close it
-                let (old, new) = diff_line.parse_files()?;
-
-                trace!("Single diff line (mode change): new: {}", new);
-
-                let diff = patch.new_diff();
-                diff.set_info(old, new, FileOp::None, None, Some(file_mode));
-                diff.close();
-                return Ok(());
-            }
-        } else {
-            None
-        };
-
-        let op = line.get_file_op();
-
-        trace!(
-            "Diff (op = {:?}): {:?}, next_line: {:?}",
-            op,
-            diff_line,
-            line
-        );
-
-        if PatchReader::diff(&line) || line.is_empty() {
-            let (old, new) = diff_line.parse_files()?;
-
-            trace!("Single diff line: old: {} -- new: {}", old, new);
-
-            let diff = patch.new_diff();
-            diff.set_info(old, new, FileOp::None, None, file_mode);
-            diff.close();
-            self.set_last(line);
-            return Ok(());
-        }
-
-        if op == FileOp::Renamed || op == FileOp::Copied {
-            // when no changes in the file there is no ---/+++ stuff
-            // so need to get info here
-            let (shift_1, shift_2) = if op == FileOp::Renamed {
-                // 12 == len("rename from ")
-                // 10 == len("rename to ")
-                (12, 10)
-            } else {
-                // 10 == len("copy from ")
-                // 8 == len("copy to ")
-                (10, 8)
-            };
-            let old = LineReader::get_filename(
-                unsafe { line.buf.get_unchecked(shift_1..) },
-                line.get_line(),
-            )?;
-            let _line = self
-                .next(PatchReader::mv, false)
-                .ok_or_else(|| ParsepatchError::InvalidHunkHeader(self.get_line()))?;
-            let new = LineReader::get_filename(&_line.buf[shift_2..], line.get_line())?;
-
-            trace!("Copy/Renamed from {} to {}", old, new);
-
-            let diff = patch.new_diff();
-            diff.set_info(old, new, op, None, file_mode);
-
-            if let Some(mut _line) = self.next(PatchReader::mv, false) {
-                if _line.is_triple_minus() {
-                    // skip +++ line
-                    self.next(PatchReader::mv, false);
-                    line = self
-                        .next(PatchReader::mv, false)
-                        .ok_or_else(|| ParsepatchError::InvalidHunkHeader(self.get_line()))?;
-                    self.parse_hunks(&mut line, diff)?;
-                    diff.close();
-                } else {
-                    // we just have a rename/copy but no changes in the file
-                    diff.close();
-                    self.set_last(_line);
-                }
-            }
-        } else {
-            if op.is_new_or_deleted() || line.is_index() {
-                trace!("New/Delete file: {:?}", line);
-                line = if let Some(line) = self.next(PatchReader::useful, false) {
-                    line
-                } else {
-                    // Nothing more... so close it
-                    let (old, new) = diff_line.parse_files()?;
-
-                    trace!("Single new/delete diff line: new: {}", new);
-
-                    let diff = patch.new_diff();
-                    diff.set_info(old, new, op, None, file_mode);
-                    diff.close();
-                    return Ok(());
-                };
-                trace!("New/Delete file: next useful line {:?}", line);
-                if line.is_binary() {
-                    // We've file info only in the diff line
-                    // TODO: old is probably useless here
-                    let (old, new) = diff_line.parse_files()?;
-
-                    trace!("Binary file (op == {:?}): {}", op, new);
-
-                    let diff = patch.new_diff();
-                    let sizes = self.skip_binary();
-
-                    diff.set_info(old, new, op, Some(sizes), file_mode);
-                    diff.close();
-                    return Ok(());
-                } else if PatchReader::diff(&line) {
-                    let (old, new) = diff_line.parse_files()?;
-
-                    trace!("Single new/delete diff line: new: {}", new);
-
-                    let diff = patch.new_diff();
-                    diff.set_info(old, new, op, None, file_mode);
-                    diff.close();
-                    self.set_last(line);
-                    return Ok(());
-                }
-            }
-
+        // Index and (dis)similarity headers can be ignored in any position.
+        while let Some(line) = self.next_if(|line| !line.is_diff() && !line.buf.is_empty()) {
             if line.is_triple_minus() {
-                self.parse_minus(&mut line, op, file_mode, patch)?;
+                return self.parse_minus(line, op, file_mode, paths, patch);
             }
+            if line.is_binary() {
+                has_header = true;
+                binary_sizes = Some(self.skip_binary());
+                break;
+            }
+            if line.buf.starts_with(b"old mode ") {
+                let old = line.parse_mode("old mode ")?;
+                let new = self
+                    .next_line()
+                    .ok_or(ParsepatchError::NewModeExpected(self.line))?;
+                let new = new
+                    .parse_mode("new mode ")
+                    .map_err(|_| ParsepatchError::NewModeExpected(new.line))?;
+                file_mode = Some(FileMode { old, new });
+            } else if line.buf.starts_with(b"new file") {
+                op = FileOp::New(line.parse_mode("new file mode ")?);
+            } else if line.buf.starts_with(b"deleted file") {
+                op = FileOp::Deleted(line.parse_mode("deleted file mode ")?);
+            } else if line.buf.starts_with(b"rename from") {
+                op = FileOp::Renamed;
+                paths = Some(self.operation_paths(line, "rename from ", "rename to ")?);
+            } else if line.buf.starts_with(b"copy from") {
+                op = FileOp::Copied;
+                paths = Some(self.operation_paths(line, "copy from ", "copy to ")?);
+            } else if !has_header && !line.is_index() {
+                // Not a diff header (e.g. some text in the commit message).
+                return Ok(());
+            }
+            has_header = true;
         }
 
+        // Only a Git diff can stand alone without any file headers.
+        if !has_header && !header.buf.starts_with(b"diff --git ") {
+            return Ok(());
+        }
+
+        let (old, new) = match paths {
+            Some(paths) => paths,
+            None => header.parse_files()?,
+        };
+        trace!("{:?}: {} -> {}", op, old, new);
+        let diff = patch.new_diff();
+        diff.set_info(old, new, op, binary_sizes, file_mode);
+        diff.close();
         Ok(())
+    }
+
+    fn operation_paths(
+        &mut self,
+        line: LineReader<'a>,
+        from: &str,
+        to: &str,
+    ) -> Result<(&'a str, &'a str)> {
+        let old = line.operation_path(from)?;
+        let new = self
+            .next_line()
+            .ok_or(ParsepatchError::NoFilename(self.line))?
+            .operation_path(to)?;
+        Ok((old, new))
     }
 
     fn parse_minus<D: Diff, P: Patch<D>>(
         &mut self,
-        line: &mut LineReader,
+        minus: LineReader,
         op: FileOp,
         file_mode: Option<FileMode>,
+        paths: Option<(&str, &str)>,
         patch: &mut P,
     ) -> Result<()> {
-        trace!("DEBUG (---): {:?}", line);
-
-        // here we've a ---
-        let old = LineReader::get_filename(&line.buf[3..], line.get_line())?;
-        let _line = self
-            .next(PatchReader::mv, false)
-            .ok_or_else(|| ParsepatchError::InvalidHunkHeader(self.get_line()))?;
-
-        if !_line.is_triple_plus() {
-            trace!("DEBUG (not a +++): {:?}", _line);
+        let plus = self
+            .next_line()
+            .ok_or(ParsepatchError::InvalidHunkHeader(self.line))?;
+        if !plus.is_triple_plus() {
             return Ok(());
         }
-        // 3 == len("+++")
-        let new = LineReader::get_filename(&_line.buf[3..], line.get_line())?;
+        let (old, new) = match paths {
+            Some(paths) => paths,
+            None => (
+                LineReader::get_filename(&minus.buf[3..], minus.line)?,
+                LineReader::get_filename(&plus.buf[3..], plus.line)?,
+            ),
+        };
 
-        trace!("Files: old: {} -- new: {}", old, new);
-
+        trace!("{:?}: {} -> {}", op, old, new);
         let diff = patch.new_diff();
         diff.set_info(old, new, op, None, file_mode);
-        let mut line = self
-            .next(PatchReader::mv, false)
-            .ok_or_else(|| ParsepatchError::InvalidHunkHeader(self.get_line()))?;
-        self.parse_hunks(&mut line, diff)?;
-        diff.close();
-
-        Ok(())
-    }
-
-    fn parse_hunks<D: Diff>(&mut self, line: &mut LineReader, diff: &mut D) -> Result<()> {
-        let (o1, o2, n1, n2) = line.parse_numbers()?;
-        self.parse_hunk(o1, o2, n1, n2, diff);
-        while let Some(line) = self.next(PatchReader::hunk_at, true) {
-            let (o1, o2, n1, n2) = line.parse_numbers()?;
+        let mut hunk = self
+            .next_line()
+            .ok_or(ParsepatchError::InvalidHunkHeader(self.line))?;
+        loop {
+            let (o1, o2, n1, n2) = hunk.parse_numbers()?;
             self.parse_hunk(o1, o2, n1, n2, diff);
+            match self.next_if(|line| line.buf.starts_with(b"@@ -")) {
+                Some(next) => hunk = next,
+                None => break,
+            }
         }
-
+        diff.close();
         Ok(())
     }
 
@@ -558,7 +440,7 @@ impl<'a> PatchReader<'a> {
     ) {
         diff.new_hunk();
 
-        while let Some(line) = self.next(PatchReader::hunk_change, true) {
+        while let Some(line) = self.next_if(Self::hunk_change) {
             if let Some(first) = line.buf.first() {
                 match *first {
                     b'-' => {
@@ -593,70 +475,35 @@ impl<'a> PatchReader<'a> {
         }
     }
 
-    fn set_last(&mut self, line: LineReader<'a>) {
-        self.last = Some(line);
+    fn next_line(&mut self) -> Option<LineReader<'a>> {
+        self.next_if(|_| true)
     }
 
-    fn next<F>(&mut self, filter: F, return_on_false: bool) -> Option<LineReader<'a>>
-    where
-        F: Fn(&LineReader) -> bool,
-    {
-        let mut l = None;
-        std::mem::swap(&mut l, &mut self.last);
-
-        if let Some(line) = l {
-            if filter(&line) {
-                return Some(line);
-            } else if return_on_false {
-                return None;
-            }
+    // Leave the line for the next parser if it doesn't match.
+    fn next_if(&mut self, accept: impl FnOnce(&LineReader) -> bool) -> Option<LineReader<'a>> {
+        let raw = self.buf.split_inclusive(|&c| c == b'\n').next()?;
+        let buf = raw
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw.strip_suffix(b"\n"))
+            .unwrap_or(raw);
+        let line = LineReader {
+            buf,
+            line: self.line,
+        };
+        if !accept(&line) {
+            return None;
         }
-
-        let mut pos = self.pos;
-        if let Some(buf) = self.buf.get(self.pos..) {
-            for (n, c) in buf.iter().enumerate() {
-                if *c == b'\n' {
-                    let mut npos = self.pos + n;
-                    if npos > 0 {
-                        let prev = unsafe { *self.buf.get_unchecked(npos - 1) };
-                        if prev == b'\r' {
-                            npos -= 1;
-                        }
-                    }
-                    let line = LineReader {
-                        buf: unsafe { self.buf.get_unchecked(pos..npos) },
-                        line: self.line,
-                    };
-                    self.line += 1;
-                    if filter(&line) {
-                        self.pos += n + 1;
-                        return Some(line);
-                    } else if return_on_false {
-                        return None;
-                    }
-                    pos = self.pos + n + 1;
-                }
-            }
-        }
-        None
+        self.buf = &self.buf[raw.len()..];
+        self.line += 1;
+        Some(line)
     }
 
     fn skip_until_empty_line(&mut self) {
-        let mut spos = 0;
-        if let Some(buf) = self.buf.get(self.pos..) {
-            for (n, c) in buf.iter().enumerate() {
-                if *c == b'\n' {
-                    self.line += 1;
-                    if n == spos {
-                        self.pos += n + 1;
-                        return;
-                    } else {
-                        spos = n + 1;
-                    }
-                }
+        while let Some(line) = self.next_line() {
+            if line.buf.is_empty() {
+                break;
             }
         }
-        self.pos = self.buf.len();
     }
 
     fn parse_usize(buf: &[u8]) -> usize {
@@ -667,45 +514,17 @@ impl<'a> PatchReader<'a> {
 
     fn skip_binary(&mut self) -> Vec<BinaryHunk> {
         let mut sizes = Vec::new();
-        while let Some(buf) = self.buf.get(self.pos..) {
-            if buf.starts_with(b"literal ") {
-                self.pos += 8;
-                let buf = unsafe { self.buf.get_unchecked(self.pos..) };
-                sizes.push(BinaryHunk::Literal(Self::parse_usize(buf)));
-            } else if buf.starts_with(b"delta ") {
-                self.pos += 6;
-                let buf = unsafe { self.buf.get_unchecked(self.pos..) };
-                sizes.push(BinaryHunk::Delta(Self::parse_usize(buf)));
+        loop {
+            if let Some(size) = self.buf.strip_prefix(b"literal ") {
+                sizes.push(BinaryHunk::Literal(Self::parse_usize(size)));
+            } else if let Some(size) = self.buf.strip_prefix(b"delta ") {
+                sizes.push(BinaryHunk::Delta(Self::parse_usize(size)));
             } else {
                 break;
             }
             self.skip_until_empty_line();
         }
         sizes
-    }
-
-    fn useful(line: &LineReader) -> bool {
-        line.is_binary() || line.is_triple_minus() || Self::diff(line)
-    }
-
-    fn starter(line: &LineReader) -> bool {
-        line.is_triple_minus() || Self::diff(line)
-    }
-
-    fn diff(line: &LineReader) -> bool {
-        line.buf.starts_with(b"diff -")
-    }
-
-    fn mv(_: &LineReader) -> bool {
-        true
-    }
-
-    fn hunk_at(line: &LineReader) -> bool {
-        line.buf.starts_with(b"@@ -")
-    }
-
-    fn old_mode(line: &LineReader) -> bool {
-        line.buf.starts_with(b"old mode ")
     }
 
     fn hunk_change(line: &LineReader) -> bool {
@@ -767,42 +586,22 @@ mod tests {
 
     #[test]
     fn test_skip_until_empty_line() {
-        let s = vec!["a. string1", "b. string2", "", "c. string3"];
-        let s = s.join("\n");
-        let cpos = s.find('c').unwrap();
         let mut p = PatchReader {
-            buf: s.as_bytes(),
-            pos: 0,
+            buf: b"a. string1\nb. string2\n\nc. string3",
             line: 1,
-            last: None,
         };
         p.skip_until_empty_line();
-        assert!(p.pos == cpos);
+        assert_eq!(p.buf, b"c. string3");
     }
 
     #[test]
     fn test_skip_binary() {
-        let s = vec![
-            "literal 1",
-            "abcdef",
-            "ghijkl",
-            "",
-            "delta 2",
-            "abcdef",
-            "ghijkl",
-            "",
-            "Hello",
-        ];
-        let s = s.join("\n");
-        let hpos = s.find('H').unwrap();
         let mut p = PatchReader {
-            buf: s.as_bytes(),
-            pos: 0,
+            buf: b"literal 1\nabcdef\nghijkl\n\ndelta 2\nabcdef\nghijkl\n\nHello",
             line: 1,
-            last: None,
         };
         let sizes = p.skip_binary();
-        assert_eq!(p.pos, hpos);
+        assert_eq!(p.buf, b"Hello");
         assert_eq!(sizes, vec![BinaryHunk::Literal(1), BinaryHunk::Delta(2)]);
     }
 
