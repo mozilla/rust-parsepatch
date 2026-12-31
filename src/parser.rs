@@ -1,4 +1,5 @@
 use log::trace;
+use std::borrow::Cow;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::File;
 use std::io::Read;
@@ -192,66 +193,96 @@ impl<'a> LineReader<'a> {
         Ok((old_start, old_lines, new_start, new_lines))
     }
 
-    fn get_filename(buf: &[u8], line: usize) -> Result<&str> {
-        let mut iter = buf.iter();
-        let pos1 = iter
+    // Git quotes a path as a C string. Decode octal escapes to bytes before
+    // interpreting UTF-8, since a single character can span several escapes.
+    fn decode_path(path: &'a [u8], prefixes: &[&[u8]], line: usize) -> Result<Cow<'a, str>> {
+        let quoted = path.starts_with(b"\"");
+        let path = if quoted {
+            path[1..]
+                .strip_suffix(b"\"")
+                .ok_or(ParsepatchError::NoFilename(line))?
+        } else {
+            path
+        };
+        let path = prefixes
+            .iter()
+            .find_map(|p| path.strip_prefix(*p))
+            .unwrap_or(path);
+        if !quoted {
+            return std::str::from_utf8(path)
+                .map(Cow::Borrowed)
+                .map_err(|_| ParsepatchError::InvalidString(line));
+        }
+
+        let mut decoded = Vec::with_capacity(path.len());
+        let mut bytes = path.iter().copied();
+        while let Some(byte) = bytes.next() {
+            if byte != b'\\' {
+                decoded.push(byte);
+                continue;
+            }
+            decoded.push(match bytes.next() {
+                Some(b'a') => 7,
+                Some(b'b') => 8,
+                Some(b't') => b'\t',
+                Some(b'n') => b'\n',
+                Some(b'v') => 11,
+                Some(b'f') => 12,
+                Some(b'r') => b'\r',
+                Some(c @ (b'\\' | b'"')) => c,
+                Some(a @ b'0'..=b'3') => match (bytes.next(), bytes.next()) {
+                    (Some(b @ b'0'..=b'7'), Some(c @ b'0'..=b'7')) => {
+                        (a - b'0') * 64 + (b - b'0') * 8 + (c - b'0')
+                    }
+                    _ => return Err(ParsepatchError::InvalidString(line)),
+                },
+                _ => return Err(ParsepatchError::InvalidString(line)),
+            });
+        }
+        String::from_utf8(decoded)
+            .map(Cow::Owned)
+            .map_err(|_| ParsepatchError::InvalidString(line))
+    }
+
+    fn get_filename(buf: &'a [u8], line: usize) -> Result<Cow<'a, str>> {
+        let start = buf
+            .iter()
             .position(|c| *c != b' ')
             .ok_or(ParsepatchError::NoFilename(line))?;
-        let pos2 = iter.position(|c| *c == b'\t');
-        let buf = if let Some(pos2) = pos2 {
-            unsafe { buf.get_unchecked(pos1..=pos1 + pos2) }
+        let path = buf[start..]
+            .split(|c| *c == b'\t')
+            .next()
+            .unwrap_or_default();
+        if path == b"/dev/null" {
+            Ok(Cow::Borrowed(""))
         } else {
-            unsafe { buf.get_unchecked(pos1..) }
-        };
-        let buf = if let Some(start) = buf.get(..2) {
-            if start == b"a/" || start == b"b/" {
-                unsafe { buf.get_unchecked(2..) }
-            } else {
-                buf
-            }
-        } else {
-            buf
-        };
-
-        if buf == b"/dev/null" {
-            Ok("")
-        } else {
-            std::str::from_utf8(buf).map_err(|_| ParsepatchError::InvalidString(line))
+            Self::decode_path(path, &[b"a/", b"b/"], line)
         }
     }
 
-    fn get_file<'b>(slice: Option<&'b [u8]>, starter: &[u8]) -> &'b [u8] {
-        if let Some(path) = slice {
-            if let Some(start) = path.get(..2) {
-                if start == starter {
-                    unsafe { path.get_unchecked(2..) }
-                } else {
-                    path
-                }
-            } else {
-                path
+    fn parse_files(&self) -> Result<(Cow<'a, str>, Cow<'a, str>)> {
+        // Skip "diff" and the option, then split only outside of quotes.
+        let paths = self
+            .buf
+            .splitn(3, |c| *c == b' ')
+            .nth(2)
+            .unwrap_or_default();
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut files = paths.splitn(2, |&c| {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' && quoted {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = !quoted;
+            } else if c == b' ' && !quoted {
+                return true;
             }
-        } else {
-            &[]
-        }
-    }
-
-    fn parse_files(&self) -> Result<(&str, &str)> {
-        // We know we start with 'diff '
-        let buf = unsafe { self.buf.get_unchecked(5..) };
-        let mut iter = buf.split(|c| *c == b' ');
-
-        // skip --git or -r
-        iter.next();
-
-        let old_path = LineReader::get_file(iter.next(), b"a/");
-        let new_path = LineReader::get_file(iter.next(), b"b/");
-
-        let old = std::str::from_utf8(old_path)
-            .map_err(|_| ParsepatchError::InvalidString(self.get_line()))?;
-        let new = std::str::from_utf8(new_path)
-            .map_err(|_| ParsepatchError::InvalidString(self.get_line()))?;
-
+            false
+        });
+        let old = Self::decode_path(files.next().unwrap_or_default(), &[b"a/"], self.line)?;
+        let new = Self::decode_path(files.next().unwrap_or_default(), &[b"b/"], self.line)?;
         Ok((old, new))
     }
 
@@ -265,13 +296,13 @@ impl<'a> LineReader<'a> {
     }
 
     // Git's rename/copy headers contain repository-relative paths without diff prefixes.
-    fn operation_path(&self, prefix: &str) -> Result<&'a str> {
+    fn operation_path(&self, prefix: &str) -> Result<Cow<'a, str>> {
         let path = self
             .buf
             .strip_prefix(prefix.as_bytes())
             .filter(|path| !path.is_empty())
             .ok_or(ParsepatchError::NoFilename(self.line))?;
-        std::str::from_utf8(path).map_err(|_| ParsepatchError::InvalidString(self.line))
+        Self::decode_path(path, &[], self.line)
     }
 }
 
@@ -372,7 +403,7 @@ impl<'a> PatchReader<'a> {
         };
         trace!("{:?}: {} -> {}", op, old, new);
         let diff = patch.new_diff();
-        diff.set_info(old, new, op, binary_sizes, file_mode);
+        diff.set_info(&old, &new, op, binary_sizes, file_mode);
         diff.close();
         Ok(())
     }
@@ -382,7 +413,7 @@ impl<'a> PatchReader<'a> {
         line: LineReader<'a>,
         from: &str,
         to: &str,
-    ) -> Result<(&'a str, &'a str)> {
+    ) -> Result<(Cow<'a, str>, Cow<'a, str>)> {
         let old = line.operation_path(from)?;
         let new = self
             .next_line()
@@ -396,7 +427,7 @@ impl<'a> PatchReader<'a> {
         minus: LineReader,
         op: FileOp,
         file_mode: Option<FileMode>,
-        paths: Option<(&str, &str)>,
+        paths: Option<(Cow<'_, str>, Cow<'_, str>)>,
         patch: &mut P,
     ) -> Result<()> {
         let plus = self
@@ -415,7 +446,7 @@ impl<'a> PatchReader<'a> {
 
         trace!("{:?}: {} -> {}", op, old, new);
         let diff = patch.new_diff();
-        diff.set_info(old, new, op, None, file_mode);
+        diff.set_info(&old, &new, op, None, file_mode);
         let mut hunk = self
             .next_line()
             .ok_or(ParsepatchError::InvalidHunkHeader(self.line))?;
@@ -566,11 +597,29 @@ mod tests {
             ("  a/hello/world", "hello/world"),
             ("   b/world/hello\t", "world/hello"),
             (" /dev/null\t", ""),
+            (r#" "b/h\303\251h\303\251.txt""#, "héhé.txt"),
+            (r#" "a/a\tb\"c\\d""#, "a\tb\"c\\d"),
         ];
         for c in cases.iter() {
             let buf = c.0.as_bytes();
             let p = LineReader::get_filename(buf, 0).unwrap();
             assert!(p == c.1);
+        }
+    }
+
+    #[test]
+    fn test_quoted_operation_path() {
+        let line = LineReader {
+            buf: br#"rename from "a/old\012file""#,
+            line: 1,
+        };
+        assert_eq!(line.operation_path("rename from ").unwrap(), "a/old\nfile");
+    }
+
+    #[test]
+    fn test_invalid_quoted_path() {
+        for path in [r#""a/bad\07""#, r#""a/bad\377""#, r#""a/bad\400""#] {
+            assert!(LineReader::get_filename(path.as_bytes(), 1).is_err());
         }
     }
 
@@ -609,6 +658,10 @@ mod tests {
     #[test]
     fn test_parse_files() {
         let diffs = vec![
+            (
+                r#"diff --git "a/first \303\251" "b/second \303\251""#,
+                ("first é", "second é"),
+            ),
             (
                 "diff --git a/foo/bar.cpp b/Foo/Bar/bar.cpp",
                 ("foo/bar.cpp", "Foo/Bar/bar.cpp"),
